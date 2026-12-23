@@ -51,12 +51,12 @@ struct WallpaperLibraryView: View {
                     }
                 }
             }
-            .fileImporter(
-                isPresented: $importing,
-                allowedContentTypes: [.item],
-                allowsMultipleSelection: false
-            ) { result in
-                handleImport(result)
+            .sheet(isPresented: $importing) {
+                WallpaperFilePicker { result in
+                    importing = false
+                    handleImport(result)
+                }
+                .ignoresSafeArea()
             }
             .confirmationDialog(
                 "Restore original wallpapers?",
@@ -115,21 +115,13 @@ struct WallpaperLibraryView: View {
         .padding(.top, 60)
     }
 
-    private func handleImport(_ result: Result<[URL], Error>) {
+    private func handleImport(_ result: Result<URL, Error>) {
         switch result {
         case .failure(let error):
             library.errorMessage = error.localizedDescription
-        case .success(let urls):
-            guard let url = urls.first else { return }
-            let name = url.deletingPathExtension().lastPathComponent
+        case .success(let url):
             do {
-                let pack = try library.importArchive(
-                    from: url,
-                    name: name,
-                    sourceLabel: "Files",
-                    author: nil
-                )
-                LogStore.shared.record("Imported \(pack.name) with \(pack.descriptors.count) descriptor(s).")
+                _ = try library.importPickedFile(url)
             } catch {
                 library.errorMessage = "Import failed: \(error.localizedDescription)"
             }

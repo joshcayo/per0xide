@@ -39,6 +39,14 @@ struct ContentView: View {
         .sheet(isPresented: $logs.sheetPresented) {
             ApplyLogView()
         }
+        .onOpenURL { url in
+            do {
+                _ = try library.importPickedFile(url)
+                selectedTab = 0
+            } catch {
+                library.errorMessage = "Import failed: \\(error.localizedDescription)"
+            }
+        }
         .alert(
             "per0xide",
             isPresented: Binding(

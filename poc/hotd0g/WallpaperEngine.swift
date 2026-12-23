@@ -84,6 +84,43 @@ final class WallpaperStore: ObservableObject {
 
     // MARK: - Import
 
+    /// Copies a document chosen from Files into app storage with file coordination,
+    /// then imports it. This works for local files and iCloud placeholders.
+    @discardableResult
+    func importPickedFile(_ source: URL) throws -> WallpaperPack {
+        let name = source.deletingPathExtension().lastPathComponent
+        logs.log("Importing \(source.lastPathComponent) from Files")
+
+        let temp = fm.temporaryDirectory.appendingPathComponent("per0xide-picked-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: temp) }
+        let copy = temp.appendingPathComponent(source.lastPathComponent)
+
+        let didAccess = source.startAccessingSecurityScopedResource()
+        defer { if didAccess { source.stopAccessingSecurityScopedResource() } }
+
+        var coordinationError: NSError?
+        var copyError: Error?
+        NSFileCoordinator().coordinate(readingItemAt: source, options: [], error: &coordinationError) { readable in
+            do {
+                try fm.copyItem(at: readable, to: copy)
+            } catch {
+                copyError = error
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        if let copyError { throw copyError }
+
+        do {
+            let pack = try importArchive(from: copy, name: name, sourceLabel: "Files", author: nil)
+            logs.log("Imported \(pack.name) with \(pack.descriptors.count) descriptor(s).", level: .success)
+            return pack
+        } catch {
+            logs.log("Import failed: \(error.localizedDescription)", level: .error)
+            throw error
+        }
+    }
+
     @discardableResult
     func importArchive(
         from source: URL,
