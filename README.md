@@ -1,130 +1,46 @@
-# hotd0g
+# per0xide
 
-## TLDR
+per0xide is a wallpaper editor for iOS 27.0.1, built on Josh's hotd0g fork. It "eats away" at the sandbox and lets you install PosterBoard wallpapers from one app.
 
-Hotd0g is a sandbox escape for iOS 15.0 to 27.3 (RC). (Note: as of writing, Hotd0g is a 0 day. This section will be updated once it is finally fixed.)
+It combines:
 
-Hotd0g can read and write the following roots and anything mobile owned under them (excluding Keychain, TCC and live Health):
+- **GestaltX's app shell and safe apply flow.** Pack storage, hashed installs, rollback, remove, and restore originals.
+- **blobswap's PosterBoard paths.** Descriptor folders, provider discovery, and ID randomization.
+- **hotd0g access.** The reversible sandbox grant to the PosterBoard container.
+- **Cowabunga + CAPlayground feeds.** Explore shows both wallpaper lists together.
+- **Flake's iOS 27 Clownfish fix.** Renames wallpaper content so iOS 27 can load it.
 
-- `/private/var/mobile/Containers`
-- `/private/var/mobile/Media`
-- `/private/var/mobile/Library`
+## Features
 
-`siriactionsd` coordinates running and syncing of shortcuts created in the Shortcuts application, among other Shortcuts-related auxiliary tasks. It runs as `mobile` but has a bunch of sandbox exceptions and exposes an XPC interface. It looked interesting enough so I decided to spend some of my time and tokens on it.
+- **Wallpapers tab**: import `.tendies` or `.zip` packs, see wallpaper cards with previews, apply, uninstall, delete, and restore originals.
+- **Live apply log**: when you press Apply, a log window shows the wallpaper name, provider, target paths, hash checks, wallpaper ID, and the final result.
+- **Explore tab**: browse and search Cowabunga and CAPlayground wallpapers together. Both sources are fetched, with a filter for either one.
+- **Settings tab**: access status, access check, recent logs, restore originals, open PosterBoard, and credits.
 
-In the following I'll describe what I found while exploring VoiceShortcuts and how I managed to chain it with another bug in `PhotosFileProvider` to largely improve its impact.
+## Build
 
-## Background
+GitHub Actions builds an unsigned IPA on every push to `main`.
 
-As you should know processes can mint a sandbox extension which it then consumes to access one specific path/file that's not available otherwise. One of the ways you can actually get one of these extensions is by resolving a bookmark. You give iOS a bookmark, it figures out what it points to and returns a URL with the sandbox extension.
+1. Push the repo to GitHub.
+2. Open **Actions** and run **build ipa**.
+3. Download the **per0xide-ipa** artifact.
 
-A bookmark (`NSURL` bookmark data) is a table of records. What actually matters for us is the FileProvider identifier:
+The app target is still named `hotd0g` in Xcode. The display name is `per0xide`.
 
-```
-fp:/<blob>/<provider>/<domain>/<item>
-fp:/<base64 HMAC>/com.apple.CloudDocs.iCloudDriveFileProvider/<domain UUID>/__fp/fs/fileID(58147)
-```
+## How apply works
 
-`<blob>` is Apple's integrity check on the identifier, a per-app HMAC-SHA256 over the provider/domain/item. This surely works as intended...
+1. per0xide asks hotd0g for access to `/private/var/mobile/Containers/Data/Application`.
+2. It finds the PosterBoard container under `Library/Application Support/PRBPosterExtensionDataStore`.
+3. It copies the wallpaper descriptor into the provider's `descriptors` folder under a new UUID.
+4. It hashes every file before and after the copy and verifies the result.
+5. It saves the original PosterBoard defaults once, then sets `PBF_RESET_FILE_PROTECTIONS` to true.
+6. It opens PosterBoard. Pick the wallpaper from Wallpaper Gallery.
 
-`<provider>` tells iOS what FileProvider owns that file.
+If a step fails, per0xide removes the folders it created in that run. Installed folders are only removed when their hashes still match; changes made outside per0xide are left alone.
 
-`<domain>` this field lets us pick which domain we want because a provider can serve more than one.
+## Notes
 
-`<item>` is the file we actually want resolved and will become more interesting once we point it to where we want it :p
-
-## The bug
-
-So how do we get something to resolve one of these for us? Back to `siriactionsd`.
-
-`siriactionsd` vends the mach service `com.apple.siri.VoiceShortcuts.xpc` which exports the `VCVoiceShortcutManagerXPCInterface` with around 70 methods. Particularly interesting is `-[VCVoiceShortcutManagerAccessWrapper resolveBookmarkData:completion:]` which takes bookmark data from the caller, resolves it and returns an `FPSandboxingURLWrapper`.
-
-```objc
-- (void)resolveBookmarkData:(NSData *)bookmarkData
-                 completion:(void (^)(FPSandboxingURLWrapper *, NSError *))completion
-{
-    NSError *error = nil;
-    BOOL stale = NO;
-    NSURL *url = [NSURL URLByResolvingBookmarkData:bookmarkData
-                                           options:0
-                                     relativeToURL:nil
-                               bookmarkDataIsStale:&stale
-                                             error:&error];
-    if (!url) { completion(nil, error); return; }
-
-    [url startAccessingSecurityScopedResource];
-    NSFileCoordinator *coordinator = [NSFileCoordinator new];
-    [coordinator coordinateReadingItemAtURL:url options:0 error:&error byAccessor:^(NSURL *u) {
-        BOOL writable = [u wf_fileIsWritable];
-        FPSandboxingURLWrapper *wrapper =
-            [FPSandboxingURLWrapper wrapperWithURL:u readonly:!writable error:&error];
-        completion(wrapper, error);
-    }];
-}
-```
-
-Interestingly enough this method does not utilize the check that is used for all the other ones, the VCAccessSpecifier, whose allowFileBookmarksAccess property decides whether the calling app is allowed to resolve file bookmarks at all.
-
-Here is a comparison of the vulnerable `VCVoiceShortcutManagerAccessWrapper resolveBookmarkData:completion:` and the very similar but properly gated `resolveFilePath:workflowID:completion:`.
-
-```objc
-- (void)resolveFilePath:(NSString *)path
-             workflowID:(NSString *)workflowID
-             completion:(void (^)(FPSandboxingURLWrapper *, NSError *))completion
-{
-    if (![self.accessSpecifier allowFileBookmarksAccess]) {
-        completion(nil, [NSError vc_voiceShortcutErrorWithCode:1011 reason:@"Access was denied"]);
-        return;
-    }
-
-    NSError *error = nil;
-    NSData *bookmark = [[WFDatabase defaultDatabase]
-                          bookmarkDataForWorkflowID:workflowID
-                                               path:[path stringByStandardizingPath]
-                                              error:&error];
-    if (!bookmark) { completion(nil, error); return; }
-
-    BOOL stale = NO;
-    NSURL *url = [NSURL URLByResolvingBookmarkData:bookmark.bookmarkData
-                                           options:0
-                                     relativeToURL:nil
-                               bookmarkDataIsStale:&stale
-                                             error:&error];
-    if (!url) { completion(nil, error); return; }
-
-    [url startAccessingSecurityScopedResource];
-    NSFileCoordinator *coordinator = [NSFileCoordinator new];
-    [coordinator coordinateReadingItemAtURL:url options:0 error:&error byAccessor:^(NSURL *u) {
-        BOOL writable = [u wf_fileIsWritable];
-        FPSandboxingURLWrapper *wrapper =
-            [FPSandboxingURLWrapper wrapperWithURL:u readonly:!writable error:&error];
-        completion(wrapper, error);
-    }];
-}
-```
-
-It differs in two ways, it looks up the bookmark in `WFDatabase` by `workflowID` instead of taking it from the caller and it checks `allowFileBookmarksAccess` first and returns an error when the caller isn't allowed.
-
-It looks like Apple just forgot to add the check LOL.
-
-On top of that `siriactionsd` also resolves the blob on a path that never actually checks it, so we can keep a real blob, swap the provider and item to anything, and it will still resolve.
-
-## Escalation
-
-The obvious first target were iCloud containers but I wanted more impact and the ability to read the apps real data and not just iCloud data containers.
-
-This is where `PhotosFileProvider` comes into the equation, it is vulnerable to a path traversal out of its own tree into `/private/var/mobile/Containers` and `/private/var/mobile/Media`. The only thing that actually limits us here are its own sandbox grants. So by changing the provider to `PhotosFileProvider` and setting the item to `<item> = ../../../../Data/Application` we now have read and write to the containers of other apps!
-
-The same forge also works with `LocalStorage`. We can hand it an item like `fid=<inode>` and it resolves the inode and returns the file. For this we use `fsgetpath`, it turns an inode into its real path and back, so we can now also access `/private/var/mobile/Library`.
-
-I could not figure out if the impact here can be further improved. Feel free to let me know on Discord @lostfnm or submit a PR :)
-
-## Notes to Apple
-
-I really didn't want to drop this as a 0 day. I know the risks that come with releasing it before it is fixed, but your actions force me to do it.
-
-I found and reported this vulnerability on 24/07/2026, that's FIVE months ago! Since then it looks like nothing has happened, the report hasn't moved and the Fall 2026 fix estimate just disappeared one day.
-
-I have not shared this exploit with anyone, yet at least two different people also have it in hand. I wanted to just get a bounty and go down the good path, but I cannot do that anymore. I know that I will not receive a payout if anyone releases this publicly before it's patched, and I will also get no recognition if I am not first to release it.
-
-If your system would still award researchers who reported issues first, instead of screwing all of us over, I wouldn't be forced to drop it as a 0 day.
+- Use only on your own device.
+- iOS 27 support uses Flake's Clownfish rename. If a wallpaper does not appear, run **Restore Original Wallpapers**, then apply it again.
+- Community wallpapers come from the Cowabunga (SerStars/Nugget-Wallpapers) and CAPlayground feeds. Credit goes to their creators.
+- per0xide is licensed under GPL-3.0. See [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md).
