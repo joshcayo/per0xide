@@ -183,7 +183,7 @@ final class WallpaperStore: ObservableObject {
         logs.log("Requesting access to \(appRootPath)")
         let handle = GXHotd0gAccess.acquirePath(appRootPath)
         guard handle >= 0 else {
-            let detail = GXHotd0gAccess.descriptionForError(handle)
+            let detail = GXHotd0gAccess.description(forError: handle)
             logs.log("Access failed: \(detail) (code \(handle))", level: .error)
             throw EngineError.accessFailed(handle, detail)
         }
