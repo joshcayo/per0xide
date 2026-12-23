@@ -5,10 +5,6 @@ on:
   push:
     branches: [main]
 
-concurrency:
-  group: per0xide-ipa
-  cancel-in-progress: true
-
 jobs:
   build:
     runs-on: macos-latest
